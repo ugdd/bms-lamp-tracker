@@ -1,82 +1,61 @@
-"""
-BMS Lamp Tracker - 設定管理
-DB パスを settings.json に保存し、起動時に読み込みます。
-"""
+"""BMS Lamp Tracker - 設定管理（settings.json）"""
+
+from __future__ import annotations
 
 import json
+import logging
 import sys
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
-
-def _base_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).parent
+logger = logging.getLogger(__name__)
 
 
-_SETTINGS_FILE = _base_dir() / "settings.json"
-
-# デフォルト値（初回起動時や settings.json が無い場合に使用）
-_DEFAULTS: dict[str, str] = {
-    "score_db":         r"F:\beatoraja0.8.6\player\player1\score.db",
-    "scorelog_db":      r"F:\beatoraja0.8.6\player\player1\scorelog.db",
-    "scoredatalog_db":  r"F:\beatoraja0.8.6\player\player1\scoredatalog.db",
-    "songdata_db":      r"F:\beatoraja0.8.6\songdata.db",
-    "beatoraja_config": r"F:\beatoraja0.8.6\config_sys.json",
-}
-
-_cache: dict | None = None
+def base_dir() -> Path:
+    """設定・キャッシュ・ログの置き場所（exe なら exe と同じフォルダ）。"""
+    return Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 
 
-def load() -> dict[str, str]:
-    """設定を読み込む（キャッシュ済みなら再読み込みしない）。"""
-    global _cache
-    if _cache is not None:
-        return _cache
-    if _SETTINGS_FILE.exists():
-        try:
-            with open(_SETTINGS_FILE, encoding="utf-8") as f:
-                saved = json.load(f)
-            _cache = {**_DEFAULTS, **saved}
-            return _cache
-        except Exception:
-            pass
-    _cache = dict(_DEFAULTS)
-    return _cache
+SETTINGS_FILE = base_dir() / "settings.json"
+THEMES = ("dark", "light")
 
 
-def save(data: dict[str, str]) -> None:
-    """設定を保存し、キャッシュを更新する。hidden_tables 等の既存キーは保持する。"""
-    global _cache
-    merged = {**load(), **data}
-    with open(_SETTINGS_FILE, "w", encoding="utf-8") as f:
-        json.dump(merged, f, ensure_ascii=False, indent=2)
-    _cache = merged
+@dataclass(frozen=True, slots=True)
+class Settings:
+    score_db: str = r"F:\beatoraja0.8.6\player\player1\score.db"
+    scorelog_db: str = r"F:\beatoraja0.8.6\player\player1\scorelog.db"
+    scoredatalog_db: str = r"F:\beatoraja0.8.6\player\player1\scoredatalog.db"
+    songdata_db: str = r"F:\beatoraja0.8.6\songdata.db"
+    beatoraja_config: str = r"F:\beatoraja0.8.6\config_sys.json"
+    bmz_root: str = ""
+    theme: str = "dark"
+    source: str = "beatoraja"
+    hidden_tables: tuple[str, ...] = ()
 
 
-def reload() -> dict[str, str]:
-    """キャッシュを破棄して再読み込みする。"""
-    global _cache
-    _cache = None
-    return load()
+def parse(raw: object) -> Settings:
+    """不明なキーや型の合わない値は無視して既定値を使う。"""
+    if not isinstance(raw, dict):
+        return Settings()
+    texts = {
+        f.name: raw[f.name] for f in fields(Settings)
+        if f.name != "hidden_tables" and isinstance(raw.get(f.name), str)
+    }
+    if texts.get("theme") not in THEMES:
+        texts.pop("theme", None)
+    hidden = raw.get("hidden_tables")
+    return Settings(**texts, hidden_tables=tuple(map(str, hidden)) if isinstance(hidden, list) else ())
 
 
-def get(key: str) -> str:
-    """指定キーの設定値を返す。"""
-    return load()[key]
+def load(path: Path = SETTINGS_FILE) -> Settings:
+    if not path.exists():
+        return Settings()
+    try:
+        return parse(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as e:
+        logger.error("設定を読めないため既定値で起動します: %s: %s", path, e)
+        return Settings()
 
 
-def get_hidden_tables() -> list[str]:
-    """非表示テーブル名のリストを返す。"""
-    val = load().get("hidden_tables", [])
-    return val if isinstance(val, list) else []
-
-
-def set_hidden_tables(names: list[str]) -> None:
-    """非表示テーブル名のリストを保存する。"""
-    global _cache
-    current = load()
-    current["hidden_tables"] = names
-    with open(_SETTINGS_FILE, "w", encoding="utf-8") as f:
-        json.dump(current, f, ensure_ascii=False, indent=2)
-    _cache = current
+def save(value: Settings, path: Path = SETTINGS_FILE) -> None:
+    path.write_text(json.dumps(asdict(value), ensure_ascii=False, indent=2), encoding="utf-8")

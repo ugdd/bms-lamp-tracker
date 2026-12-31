@@ -1,37 +1,27 @@
-"""
-BMS Lamp Tracker - 難易度表ローダー
-beatoraja config.json から tableURL を読み込み、各テーブルデータを取得してキャッシュする。
+"""BMS Lamp Tracker - beatoraja 用の難易度表ローダー
+
+beatoraja の設定から tableURL を読み込み、各テーブルを取得してキャッシュする。
 """
 
 import json
 import logging
 import re
-import sys
 import time
-import threading
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
 
-import settings as _s
+from models import SourceError, TableData, TableEntry
+from settings import base_dir
 
 logger = logging.getLogger(__name__)
 
 
-def _base_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).parent
-
-
-CACHE_FILE = _base_dir() / "table_cache.json"
+CACHE_FILE = base_dir() / "table_cache.json"
 TIMEOUT    = 20
-CACHE_TTL  = 86400  # 24 時間 (秒)
 
-_CFG_ENCODINGS = ["utf-8", "utf-8-sig", "cp932", "shift_jis", "latin-1"]
-
-_LoadCallback = Callable[[dict], None]
+_CFG_ENCODINGS = ["utf-8-sig", "cp932", "shift_jis", "latin-1"]
 
 
 # ────────────────────────────────────────────────────────────
@@ -154,23 +144,19 @@ def _fetch_table(
 #  公開 API
 # ────────────────────────────────────────────────────────────
 
-def get_table_urls() -> list[str]:
-    """beatoraja config.json から tableURL 一覧を取得。"""
-    cfg_path = _s.get("beatoraja_config")
+def get_table_urls(cfg_path: str) -> list[str]:
+    """beatoraja の設定ファイルから tableURL 一覧を取得する。"""
     for enc in _CFG_ENCODINGS:
         try:
             with open(cfg_path, encoding=enc) as f:
-                cfg = json.load(f)
-            urls = cfg.get("tableURL", [])
-            logger.info("config.json (%s): %d table URLs", enc, len(urls))
+                urls = json.load(f).get("tableURL", [])
+            logger.info("%s (%s): %d table URLs", cfg_path, enc, len(urls))
             return urls
         except UnicodeDecodeError:
             continue
-        except Exception as e:
-            logger.error("config.json load failed: %s", e)
-            return []
-    logger.error("config.json: all encodings failed")
-    return []
+        except (OSError, ValueError, AttributeError) as e:
+            raise SourceError(f"beatoraja の設定を読めませんでした: {cfg_path}\n{e}") from e
+    raise SourceError(f"beatoraja の設定の文字コードを判別できませんでした: {cfg_path}")
 
 
 def load_cache() -> Optional[dict]:
@@ -207,7 +193,7 @@ def fetch_all_tables(
     md5_map: Optional[dict] = None,
 ) -> dict:
     """
-    全テーブルを取得してマージする（同期。バックグラウンドスレッドから呼ぶこと）。
+    全テーブルを順に取得してマージする（時間がかかるので別スレッドから呼ぶこと）。
     on_progress(table_name, current, total) で進捗通知。
     md5_map: {md5: sha256} — sha256 フィールドが無いテーブルのフォールバック。
     戻り値: {sha256: [entry, ...]}
@@ -231,44 +217,16 @@ def fetch_all_tables(
             })
 
     logger.info("fetch_all_tables done: %d sha256 entries", len(combined))
+    if not combined:
+        # 通信できなかったときに、手元のキャッシュを空で上書きしない
+        raise SourceError("難易度表を 1 つも取得できませんでした。インターネット接続を確認してください。")
     save_cache(combined)
     return combined
 
 
-def start_background_fetch(
-    urls: list[str],
-    on_done: _LoadCallback,
-    on_progress: Optional[Callable[[str, int, int], None]] = None,
-    md5_map: Optional[dict] = None,
-) -> threading.Thread:
-    """
-    バックグラウンドスレッドで全テーブルを取得し、完了時に on_done を呼ぶ。
-    (on_done は子スレッドから呼ばれるため、tkinter の after() でラップすること)
-    """
-    def _run():
-        data = fetch_all_tables(urls, on_progress=on_progress, md5_map=md5_map)
-        on_done(data)
-
-    t = threading.Thread(target=_run, daemon=True)
-    t.start()
-    return t
-
-
-def format_table_levels(entries: list[dict], max_items: int = 3) -> str:
-    """
-    テーブルエントリ一覧を短い表示文字列にまとめる。
-    例: "★5 ☆8"
-    """
-    if not entries:
-        return ""
-    seen: set[str] = set()
-    parts: list[str] = []
-    for e in entries:
-        key = e.get("table_name", "")
-        if key in seen:
-            continue
-        seen.add(key)
-        parts.append(e["display"])
-        if len(parts) >= max_items:
-            break
-    return " ".join(parts)
+def to_table_data(raw: dict[str, list[dict]]) -> TableData:
+    """キャッシュ形式を共通モデルに変換する。"""
+    return TableData(
+        {sha: tuple(TableEntry(e["table_name"], e["symbol"], e["level"]) for e in found) for sha, found in raw.items()},
+        {},
+    )
