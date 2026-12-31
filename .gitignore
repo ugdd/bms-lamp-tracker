@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+.venv/
+# 実行時に生成されるファイル
+settings.json
+table_cache.json
+*.log
